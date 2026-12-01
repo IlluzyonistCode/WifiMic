@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>WiFi Mic Controller</title>
+<style>
+body {
+margin: 0;
+min-height: 100vh;
+display: flex;
+align-items: center;
+justify-content: center;
+background: #0f1115;
+color: #e6e8ee;
+font-family: system-ui, sans-serif;
+}
+.card {
+width: min(420px, 90vw);
+padding: 28px;
+border-radius: 16px;
+background: #171a21;
+box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+text-align: center;
+}
+h1 {
+font-size: 22px;
+margin: 0 0 12px;
+}
+#status {
+color: #7fd1ae;
+font-size: 14px;
+min-height: 18px;
+margin: 4px 0;
+}
+#stats {
+color: #8a93a6;
+font-size: 14px;
+margin: 4px 0 12px;
+}
+button {
+width: 100%;
+padding: 14px;
+margin: 6px 0;
+border: 0;
+border-radius: 10px;
+font-size: 16px;
+cursor: pointer;
+}
+#start {
+background: #2ecc71;
+color: #08130c;
+}
+#stop {
+background: #e74c3c;
+color: #1c0906;
+}
+button:disabled {
+opacity: 0.4;
+cursor: default;
+}
+.hint {
+color: #8a93a6;
+font-size: 13px;
+line-height: 1.5;
+}
+</style>
+</head>
+<body>
+<main class='card'>
+<h1>WiFi Mic</h1>
+<p id='status'>idle</p>
+<p id='stats'>0 s / 0.0 MB</p>
+<button id='start'>Start broadcasting</button>
+<button id='stop' disabled>Stop</button>
+<p class='hint'>Allow microphone access when the browser asks for it. Keep this tab in the foreground, the page holds a screen wake lock while broadcasting.</p>
+</main>
+<script>
+const statusLabel = document.getElementById('status')
+const statsLabel = document.getElementById('stats')
+const startButton = document.getElementById('start')
+const stopButton = document.getElementById('stop')
+
+let audioContext = null
+let mediaStream = null
+let workletNode = null
+let sourceNode = null
+let socket = null
+let wakeLock = null
+let sentBytes = 0
+let startedAt = 0
+
+startButton.addEventListener('click', () => startBroadcast())
+stopButton.addEventListener('click', () => stopBroadcast())
+setInterval(updateStats, 500)
+
+async function startBroadcast() {
+startButton.disabled = true
+setStatus('requesting microphone')
+try {
+mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+audioContext = new AudioContext()
+await audioContext.audioWorklet.addModule('/worklet.js')
+socket = buildSocket()
+await waitSocketOpen(socket)
+socket.onclose = () => {
+if (audioContext) setStatus('connection lost')
+}
+workletNode = new AudioWorkletNode(audioContext, 'mic-tap')
+workletNode.port.onmessage = event => sendChunk(event.data)
+sourceNode = audioContext.createMediaStreamSource(mediaStream)
+sourceNode.connect(workletNode)
+sentBytes = 0
+startedAt = Date.now()
+setStatus('live at ' + audioContext.sampleRate + ' Hz')
+stopButton.disabled = false
+requestWakeLock()
+} catch (error) {
+setStatus('failed: ' + error.message)
+cleanupSession()
+startButton.disabled = false
+}
+}
+
+function buildSocket() {
+const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+const key = new URLSearchParams(location.search).get('key') || ''
+const socket = new WebSocket(protocol + '//' + location.host + '/ws/mic?rate=' + audioContext.sampleRate + '&key=' + encodeURIComponent(key))
+socket.binaryType = 'arraybuffer'
+return socket
+}
+
+function waitSocketOpen(socket) {
+return new Promise((resolve, reject) => {
+if (socket.readyState === 1) {
+resolve()
+return
+}
+socket.onopen = () => resolve()
+socket.onerror = () => reject(new Error('connection failed'))
+})
+}
+
+function sendChunk(floatSamples) {
+if (!socket || socket.readyState !== 1) return
+const pcm = new Int16Array(floatSamples.length)
+for (let i = 0; i < floatSamples.length; i++) {
+const value = Math.max(-1, Math.min(1, floatSamples[i]))
+pcm[i] = Math.round(value < 0 ? value * 32768 : value * 32767)
+}
+socket.send(pcm)
+sentBytes += pcm.byteLength
+}
+
+function requestWakeLock() {
+if (!navigator.wakeLock) return
+navigator.wakeLock.request('screen').then(lock => {
+wakeLock = lock
+}).catch(() => {})
+}
+
+async function stopBroadcast() {
+cleanupSession()
+setStatus('stopped')
+startButton.disabled = false
+stopButton.disabled = true
+}
+
+function cleanupSession() {
+if (sourceNode) sourceNode.disconnect()
+if (workletNode) workletNode.disconnect()
+if (audioContext) audioContext.close()
+if (mediaStream) mediaStream.getTracks().forEach(track => track.stop())
+if (socket) socket.close()
+if (wakeLock) wakeLock.release().catch(() => {})
+sourceNode = null
+workletNode = null
+audioContext = null
+mediaStream = null
+socket = null
+wakeLock = null
+startedAt = 0
+}
+
+function setStatus(text) {
+statusLabel.textContent = text
+}
+
+function updateStats() {
+if (!startedAt) {
+statsLabel.textContent = '0 s / ' + formatMegabytes(sentBytes)
+return
+}
+const seconds = Math.floor((Date.now() - startedAt) / 1000)
+statsLabel.textContent = seconds + ' s / ' + formatMegabytes(sentBytes)
+}
+
+function formatMegabytes(bytes) {
+return (bytes / 1048576).toFixed(1) + ' MB'
+}
+</script>
+</body>
+</html>

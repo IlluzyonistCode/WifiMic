@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>WiFi Mic Listener</title>
+<style>
+body {
+margin: 0;
+min-height: 100vh;
+display: flex;
+align-items: center;
+justify-content: center;
+background: #0f1115;
+color: #e6e8ee;
+font-family: system-ui, sans-serif;
+}
+.card {
+width: min(420px, 90vw);
+padding: 28px;
+border-radius: 16px;
+background: #171a21;
+box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+text-align: center;
+}
+h1 {
+font-size: 22px;
+margin: 0 0 12px;
+}
+#status {
+color: #7fd1ae;
+font-size: 14px;
+min-height: 18px;
+margin: 4px 0;
+}
+#stats {
+color: #8a93a6;
+font-size: 14px;
+margin: 4px 0 12px;
+}
+button {
+width: 100%;
+padding: 14px;
+margin: 6px 0;
+border: 0;
+border-radius: 10px;
+font-size: 16px;
+cursor: pointer;
+}
+#start {
+background: #3498db;
+color: #06131d;
+}
+#stop {
+background: #e74c3c;
+color: #1c0906;
+}
+button:disabled {
+opacity: 0.4;
+cursor: default;
+}
+.hint {
+color: #8a93a6;
+font-size: 13px;
+line-height: 1.5;
+}
+</style>
+</head>
+<body>
+<main class='card'>
+<h1>WiFi Mic</h1>
+<p id='status'>idle</p>
+<p id='stats'>0 chunks / 0.0 MB</p>
+<button id='start'>Start listening</button>
+<button id='stop' disabled>Stop</button>
+<p class='hint'>Audio starts as soon as a controller is broadcasting on the server.</p>
+</main>
+<script>
+const statusLabel = document.getElementById('status')
+const statsLabel = document.getElementById('stats')
+const startButton = document.getElementById('start')
+const stopButton = document.getElementById('stop')
+
+let socket = null
+let audioContext = null
+let playHeadTime = 0
+let sampleRate = 0
+let receivedBytes = 0
+let chunkCount = 0
+
+startButton.addEventListener('click', () => startListening())
+stopButton.addEventListener('click', () => stopListening())
+setInterval(updateStats, 500)
+
+async function startListening() {
+startButton.disabled = true
+setStatus('connecting')
+try {
+socket = buildSocket()
+await waitSocketOpen(socket)
+socket.onmessage = event => handleMessage(event.data)
+socket.onclose = () => {
+setStatus('connection lost')
+resetAudio()
+}
+setStatus('waiting for audio')
+stopButton.disabled = false
+} catch (error) {
+setStatus('failed: ' + error.message)
+closeSocket()
+startButton.disabled = false
+}
+}
+
+function buildSocket() {
+const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+const key = new URLSearchParams(location.search).get('key') || ''
+const socket = new WebSocket(protocol + '//' + location.host + '/ws/listen?key=' + encodeURIComponent(key))
+socket.binaryType = 'arraybuffer'
+return socket
+}
+
+function waitSocketOpen(socket) {
+return new Promise((resolve, reject) => {
+if (socket.readyState === 1) {
+resolve()
+return
+}
+socket.onopen = () => resolve()
+socket.onerror = () => reject(new Error('connection failed'))
+})
+}
+
+function handleMessage(raw) {
+if (!sampleRate) {
+sampleRate = new DataView(raw).getInt32(0, true)
+audioContext = new AudioContext({ sampleRate })
+audioContext.resume()
+playHeadTime = audioContext.currentTime + 0.15
+setStatus('streaming at ' + sampleRate + ' Hz')
+return
+}
+const pcm = new Int16Array(raw)
+const samples = new Float32Array(pcm.length)
+for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768
+const buffer = audioContext.createBuffer(1, samples.length, sampleRate)
+buffer.copyToChannel(samples, 0)
+const player = audioContext.createBufferSource()
+player.buffer = buffer
+player.connect(audioContext.destination)
+playHeadTime = Math.max(playHeadTime, audioContext.currentTime + 0.05)
+player.start(playHeadTime)
+playHeadTime += buffer.duration
+receivedBytes += raw.byteLength
+chunkCount++
+}
+
+async function stopListening() {
+closeSocket()
+resetAudio()
+setStatus('stopped')
+startButton.disabled = false
+stopButton.disabled = true
+}
+
+function closeSocket() {
+if (socket) socket.close()
+socket = null
+}
+
+function resetAudio() {
+if (audioContext) audioContext.close()
+audioContext = null
+sampleRate = 0
+playHeadTime = 0
+}
+
+function setStatus(text) {
+statusLabel.textContent = text
+}
+
+function updateStats() {
+statsLabel.textContent = chunkCount + ' chunks / ' + (receivedBytes / 1048576).toFixed(1) + ' MB'
+}
+</script>
+</body>
+</html>
